@@ -166,10 +166,13 @@ def run_monitor(limit: int = 50, high_score_threshold: float = DEFAULT_HIGH_SCOR
             
             evaluation = evaluator.evaluate(off)
             total_score = evaluation.get("total_score", 0.0)
-            status = "evaluated"
+            resolved_type = evaluation.get("offering_type") or off.get("offering_type", "phd")
+            off["offering_type"] = resolved_type
+            is_phd_eligible = evaluation.get("is_phd_eligible", resolved_type in ("phd", "phd_and_postdoc"))
+            status = "evaluated" if is_phd_eligible else "archived_non_phd"
             guide_path = None
             
-            print(f"    Scores -> Academic: {evaluation.get('score_academic', 0):.1f} | Geography: {evaluation.get('score_geography', 0):.1f} | Financial: {evaluation.get('score_financial', 0):.1f} ==> Total: {total_score:.1f}/10")
+            print(f"    Type: {resolved_type} | Scores -> Academic: {evaluation.get('score_academic', 0):.1f} | Geography: {evaluation.get('score_geography', 0):.1f} | Financial: {evaluation.get('score_financial', 0):.1f} ==> Total: {total_score:.1f}/10")
             
             # 4. Insert into DB to get assigned offering ID
             cursor.execute(
@@ -209,8 +212,10 @@ def run_monitor(limit: int = 50, high_score_threshold: float = DEFAULT_HIGH_SCOR
             deduplicator.existing_offerings.append(off)
             deduplicator._index_records()
             
-            # 5. Handle high scoring positions (Dossier + Notification/Email)
-            if total_score >= high_score_threshold and not evaluation.get("disqualified", False):
+            # 5. Handle high scoring PhD positions (Dossier + Email + Google Calendar)
+            if not is_phd_eligible:
+                print(f"    [Archive] Stored non-PhD position ({resolved_type}) in database for later reference (skipping email & calendar).")
+            elif total_score >= high_score_threshold and not evaluation.get("disqualified", False):
                 print(f"    ⭐ HIGH FIT MATCH! Generating application dossier and notifying...")
                 status = "high_score"
                 guide_path = dossier_gen.generate_dossier(off, evaluation)

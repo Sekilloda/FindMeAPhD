@@ -1,11 +1,11 @@
 import os
 import re
-import json
+import sys
 import sqlite3
 import warnings
 from datetime import date, datetime, timedelta
-from typing import Dict, Any, Optional, List
-from dateutil import parser
+from typing import Dict, Any, Optional
+from dateutil import parser as date_parser
 from dotenv import load_dotenv
 
 # Suppress harmless Python 3.9 EOL / LibreSSL urllib3 warnings from Google libraries
@@ -15,16 +15,14 @@ warnings.filterwarnings("ignore", message=".*urllib3.*")
 load_dotenv()
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
+
+from core.google_auth import SCOPES, get_google_credentials
 DB_PATH = os.path.join(PROJECT_ROOT, "db", "system.db")
 GMAIL_TOKEN_PATH = os.getenv("GMAIL_TOKEN_PATH", os.path.join(PROJECT_ROOT, "token.json"))
 GMAIL_CREDS_PATH = os.getenv("GMAIL_CREDENTIALS_PATH", os.path.join(PROJECT_ROOT, "credentials.json"))
 DEFAULT_CALENDAR_NAME = os.getenv("GOOGLE_CALENDAR_NAME", "🎓 Hypatia PhD Deadlines")
-
-SCOPES = [
-    "https://www.googleapis.com/auth/gmail.send",
-    "https://www.googleapis.com/auth/calendar.events",
-    "https://www.googleapis.com/auth/calendar"
-]
 
 
 class CalendarSync:
@@ -49,9 +47,9 @@ class CalendarSync:
             return None
         try:
             if re.match(r"^\d{4}-\d{2}-\d{2}$", clean):
-                return parser.isoparse(clean).date()
-            return parser.parse(clean, fuzzy=True, dayfirst=True).date()
-        except Exception:
+                return date_parser.isoparse(clean).date()
+            return date_parser.parse(clean, fuzzy=True, dayfirst=True).date()
+        except (ValueError, OverflowError, TypeError):
             return None
 
     @staticmethod
@@ -60,48 +58,19 @@ class CalendarSync:
         Returns an authenticated Google Calendar API client (v3) using token.json.
         Returns None if token is missing, expired, or lacks calendar permissions.
         """
-        if not os.path.exists(GMAIL_TOKEN_PATH):
-            return None
-
         try:
-            with open(GMAIL_TOKEN_PATH, "r", encoding="utf-8") as f:
-                token_data = json.load(f)
-                granted_scopes = set(token_data.get("scopes", []))
-                if not any("calendar" in s for s in granted_scopes):
-                    return None
-
-            from google.auth.transport.requests import Request
-            from google.oauth2.credentials import Credentials
             from googleapiclient.discovery import build
 
-            creds = Credentials.from_authorized_user_file(GMAIL_TOKEN_PATH, scopes=SCOPES)
-
-            if creds and creds.expired and creds.refresh_token:
-                try:
-                    creds.refresh(Request())
-                    with open(GMAIL_TOKEN_PATH, "w", encoding="utf-8") as token_file:
-                        token_file.write(creds.to_json())
-                    os.chmod(GMAIL_TOKEN_PATH, 0o600)
-                except Exception as refresh_err:
-                    print(f"[CalendarSync] Failed to refresh OAuth token: {refresh_err}")
-                    return None
-
-            if creds and creds.valid:
-                # Verify that token actually contains calendar permissions
-                token_scopes = set(creds.scopes or [])
-                has_cal_scope = any("calendar" in s for s in token_scopes)
-                if not has_cal_scope:
-                    return None
+            creds = get_google_credentials(
+                token_path=GMAIL_TOKEN_PATH,
+                required_scope_substring="calendar",
+                caller_tag="CalendarSync",
+            )
+            if creds:
                 return build("calendar", "v3", credentials=creds)
             return None
         except Exception as e:
-            # Handles insufficient scopes or malformed tokens gracefully
-            err_str = str(e)
-            if "insufficient" in err_str.lower() or "scope" in err_str.lower():
-                print("[CalendarSync] Google Calendar scope not yet granted in token.json.")
-                print("               Run: ./venv/bin/python scripts/setup_google.py --oauth")
-            else:
-                print(f"[CalendarSync] Initialization error: {e}")
+            print(f"[CalendarSync] Initialization error: {e}")
             return None
 
     @staticmethod
@@ -117,12 +86,16 @@ class CalendarSync:
 
         try:
             # Check existing calendars in user's account
-            cal_list = service.calendarList().list().execute()
-            items = cal_list.get("items", [])
-            for item in items:
-                summary = item.get("summary", "").strip()
-                if summary == calendar_name or summary == "Hypatia PhD Deadlines":
-                    return item["id"]
+            page_token = None
+            while True:
+                cal_list = service.calendarList().list(pageToken=page_token).execute()
+                for item in cal_list.get("items", []):
+                    summary = item.get("summary", "").strip()
+                    if summary == calendar_name or summary == "Hypatia PhD Deadlines":
+                        return item["id"]
+                page_token = cal_list.get("nextPageToken")
+                if not page_token:
+                    break
 
             # If not found, create dedicated secondary calendar
             print(f"[CalendarSync] Creating dedicated Google Calendar: '{calendar_name}'...")
@@ -158,9 +131,9 @@ class CalendarSync:
         start_date = deadline_date.isoformat()
         end_date = (deadline_date + timedelta(days=1)).isoformat()
 
-        title = offering.get("title", "PhD Opportunity")
-        institution = offering.get("institution", "University")
-        location = offering.get("location", "")
+        title = offering.get("title") or "PhD Opportunity"
+        institution = offering.get("institution") or "University"
+        location = offering.get("location") or ""
         offering_id = offering.get("id") or "untracked"
 
         score = 0.0
@@ -170,17 +143,17 @@ class CalendarSync:
         eval_summary = ""
 
         if evaluation:
-            score = evaluation.get("total_score", 0.0)
-            score_academic = evaluation.get("score_academic", 0.0)
-            score_geography = evaluation.get("score_geography", 0.0)
-            score_financial = evaluation.get("score_financial", 0.0)
-            eval_summary = evaluation.get("evaluation_summary", "")
+            score = float(evaluation.get("total_score") or 0.0)
+            score_academic = float(evaluation.get("score_academic") or 0.0)
+            score_geography = float(evaluation.get("score_geography") or 0.0)
+            score_financial = float(evaluation.get("score_financial") or 0.0)
+            eval_summary = evaluation.get("evaluation_summary") or ""
         elif offering.get("total_score"):
             score = float(offering.get("total_score") or 0.0)
             score_academic = float(offering.get("score_academic") or 0.0)
             score_geography = float(offering.get("score_geography") or 0.0)
             score_financial = float(offering.get("score_financial") or 0.0)
-            eval_summary = offering.get("evaluation_reasoning", "")
+            eval_summary = offering.get("evaluation_reasoning") or ""
 
         summary = f"🚨 [Deadline] 🎓 [{score:.1f}/10] {title} - {institution}"
         event_location = f"{institution}, {location}".strip(", ")
@@ -266,7 +239,15 @@ Discovered and monitored autonomously by Hypatia."""
         Syncs a single PhD offering's deadline to Google Calendar.
         If the event already exists, it is updated. Otherwise, a new event is created.
         Updates offerings table with calendar_event_id.
+        Strictly skips non-PhD offerings (postdocs, fellowships, staff/faculty, etc.).
         """
+        from core.fetchers import is_phd_eligible_type, is_non_phd_listing
+        otype = (evaluation or {}).get("offering_type") or offering.get("offering_type", "phd")
+        is_non_phd, _ = is_non_phd_listing(offering.get("title", ""), offering.get("description", ""), source=offering.get("source", ""))
+        if not is_phd_eligible_type(otype) or is_non_phd or (evaluation and evaluation.get("is_phd_eligible") is False):
+            print(f"[CalendarSync] Skipping non-PhD offering ({otype}): {offering.get('title', '')[:45]}")
+            return None
+
         deadline = offering.get("deadline")
         parsed_date = CalendarSync.parse_deadline(deadline)
         if not parsed_date:
@@ -278,11 +259,13 @@ Discovered and monitored autonomously by Hypatia."""
 
         svc = service or CalendarSync.get_calendar_service()
         if not svc:
+            print(f"[CalendarSync] Skipping calendar sync for offering #{offering.get('id') or '?'} (Calendar service unavailable).")
             return None
 
         cal_id = calendar_id or CalendarSync.get_or_create_calendar(svc)
         existing_event_id = offering.get("calendar_event_id")
         offering_id = offering.get("id")
+        short_title = (offering.get("title") or "PhD Opportunity")[:35]
 
         try:
             # 1. Update existing event if event ID is known
@@ -293,8 +276,11 @@ Discovered and monitored autonomously by Hypatia."""
                         eventId=existing_event_id,
                         body=event_body
                     ).execute()
-                    print(f"[CalendarSync] Updated event on Google Calendar: {parsed_date} - {offering.get('title')[:35]}...")
-                    return updated.get("id")
+                    updated_id = updated.get("id")
+                    if offering_id and updated_id:
+                        CalendarSync._record_calendar_id(offering_id, updated_id)
+                    print(f"[CalendarSync] Updated event on Google Calendar: {parsed_date} - {short_title}...")
+                    return updated_id
                 except Exception as update_err:
                     if "404" not in str(update_err):
                         print(f"[CalendarSync] Event update failed ({update_err}), trying insertion...")
@@ -323,7 +309,7 @@ Discovered and monitored autonomously by Hypatia."""
             # 3. Insert new event
             created = svc.events().insert(calendarId=cal_id, body=event_body).execute()
             created_id = created.get("id")
-            print(f"[✓] Created Google Calendar event: {parsed_date} - {offering.get('title')[:35]}... (ID: {created_id})")
+            print(f"[✓] Created Google Calendar event: {parsed_date} - {short_title}... (ID: {created_id})")
 
             if offering_id:
                 CalendarSync._record_calendar_id(offering_id, created_id)
@@ -374,9 +360,12 @@ Discovered and monitored autonomously by Hypatia."""
         c.execute("""
             SELECT id, url, title, institution, location, deadline, total_score,
                    score_academic, score_geography, score_financial,
-                   evaluation_reasoning, guide_path, calendar_event_id
+                   evaluation_reasoning, guide_path, calendar_event_id,
+                   offering_type, description, source
             FROM offerings
             WHERE total_score >= ?
+              AND COALESCE(offering_type, 'phd') IN ('phd', 'phd_and_postdoc')
+              AND COALESCE(status, '') NOT IN ('archived_non_phd', 'disqualified_non_phd')
             ORDER BY total_score DESC
         """, (threshold,))
 
@@ -418,13 +407,13 @@ Discovered and monitored autonomously by Hypatia."""
         return stats
 
 
-if __name__ == "__main__":
+def main():
     import argparse
-    parser = argparse.ArgumentParser(description="Hypatia Google Calendar Sync")
-    parser.add_argument("--sync", action="store_true", help="Sync all high-scoring positions in DB to Google Calendar")
-    parser.add_argument("--threshold", type=float, default=7.5, help="Score threshold for syncing (default: 7.5)")
-    parser.add_argument("--status", action="store_true", help="Check Google Calendar connection status")
-    args = parser.parse_args()
+    arg_parser = argparse.ArgumentParser(description="Hypatia Google Calendar Sync")
+    arg_parser.add_argument("--sync", action="store_true", help="Sync all high-scoring positions in DB to Google Calendar")
+    arg_parser.add_argument("--threshold", type=float, default=7.5, help="Score threshold for syncing (default: 7.5)")
+    arg_parser.add_argument("--status", action="store_true", help="Check Google Calendar connection status")
+    args = arg_parser.parse_args()
 
     if args.status:
         svc = CalendarSync.get_calendar_service()
@@ -437,4 +426,8 @@ if __name__ == "__main__":
     elif args.sync:
         CalendarSync.sync_all_high_scoring(threshold=args.threshold)
     else:
-        parser.print_help()
+        arg_parser.print_help()
+
+
+if __name__ == "__main__":
+    main()

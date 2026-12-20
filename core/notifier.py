@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Dict, Any
 from core.mailer import Mailer
 from core.calendar_sync import CalendarSync
+from core.fetchers import is_phd_eligible_type, is_non_phd_listing
 
 ALERTS_MD_PATH = os.path.join(os.path.dirname(__file__), '..', 'phd_alerts.md')
 
@@ -14,6 +15,8 @@ class Notifier:
     - Calendar: Populates Google Calendar with deadline events (dynamic point of reference).
     - Digest: Updates phd_alerts.md digest.
     - Secondary: Optional desktop banners.
+    Strictly skips non-PhD roles (postdocs, fellowships, staff/faculty, graduate/internships),
+    which remain archived in the database for later reference.
     """
     
     @staticmethod
@@ -21,6 +24,13 @@ class Notifier:
         title = offering.get('title', 'PhD Opportunity')
         institution = offering.get('institution', 'University')
         total_score = evaluation.get('total_score', 0.0)
+
+        # Defense-in-depth: never send emails or create calendar events for non-PhD roles
+        otype = evaluation.get('offering_type') or offering.get('offering_type', 'phd')
+        is_non_phd, reason = is_non_phd_listing(title, offering.get('description', ''), source=offering.get('source', ''))
+        if not is_phd_eligible_type(otype) or is_non_phd or evaluation.get('is_phd_eligible') is False:
+            print(f"[Notifier] Skipping email & calendar for archived non-PhD role ({otype or reason}): {title}")
+            return
         
         # 1. Primary Action: Send email with vacancy details and application pointers
         print(f"[Notifier] Dispatching email alert for: {title} ({institution})...")
@@ -31,6 +41,8 @@ class Notifier:
             cal_id = CalendarSync.sync_offering(offering, evaluation, guide_path)
             if cal_id:
                 offering["calendar_event_id"] = cal_id
+            elif CalendarSync.parse_deadline(offering.get("deadline")):
+                print(f"[Notifier] Warning: Google Calendar sync skipped or failed for: {title}")
         except Exception as cal_err:
             print(f"[Notifier] Google Calendar sync skipped: {cal_err}")
         

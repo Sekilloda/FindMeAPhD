@@ -2,8 +2,159 @@ import urllib.request
 import urllib.parse
 import json
 import re
-from typing import List, Dict, Any, Set, Optional
+from typing import List, Dict, Any, Set, Optional, Tuple
 from bs4 import BeautifulSoup
+
+
+# ==============================================================================
+# Strict PhD-Only Pre-Filter (Shared by Fetchers and Evaluator)
+# ==============================================================================
+
+_POSTDOC_TITLE_RE = re.compile(
+    r'\bpost[\s\-]?doc(?:toral|torate|tor)?\b|\bpostdoktor\b',
+    re.I
+)
+
+_PHD_STUDENT_TITLE_RE = re.compile(
+    r'\b(?:ph\.?\s*d\.?|doctoral|doktorand(?:en)?|doctorate|inphinit|promotion(?:sstelle)?)\b',
+    re.I
+)
+
+_FACULTY_OR_SENIOR_TITLE_RE = re.compile(
+    r'\b(?:'
+    r'(?:assistant|associate|full|visiting|adjunct|tenure[\s\-]?track)\s+professor|'
+    r'professor|'
+    r'lecturer|'
+    r'scientific\s+associateship|'
+    r'corresponding\s+associateship|'
+    r'group\s+leader|'
+    r'faculty\s+position|'
+    r'principal\s+investigator'
+    r')\b',
+    re.I
+)
+
+_NON_PHD_STUDENT_OR_FELLOW_TITLE_RE = re.compile(
+    r'\b(?:'
+    r'technical\s+studentship|'
+    r'summer\s+student|'
+    r'administrative\s+student|'
+    r'short[\s\-]?term\s+internship|'
+    r'desy[\s\-]?fellowship(?:s)?|'
+    r'(?:senior\s+|junior\s+)?research\s+fellow(?:ship|s)?'
+    r')\b',
+    re.I
+)
+
+# CERN SmartRecruiters staff / graduate contract codes:
+# -LD = Limited Duration Staff, -GRAP / -GR = Graduate Programme (not PhD), -FT = Fixed Term Staff
+_CERN_NON_PHD_CODE_RE = re.compile(r'-(?:LD|GRAP|GR|FT|IC|TECH)\)', re.I)
+
+# Explicit post-PhD eligibility cues in job descriptions
+_REQUIRES_EXISTING_PHD_DESC_RE = re.compile(
+    r'(?:'
+    r'working\s+physicists\s+past\s+the\s+ph\.?\s*d\.?|'
+    r'(?:you\s+)?(?:must\s+)?(?:already\s+)?(?:hold|have|possess)\s+a\s+ph\.?\s*d\.?|'
+    r'completed\s+(?:a|your|their)\s+ph\.?\s*d\.?|'
+    r'ph\.?\s*d\.?\s+(?:degree\s+)?(?:is\s+)?required|'
+    r'ph\.?\s*d\.?\s+in\s+[a-z\s,/-]{3,60}\s+or\s+equivalent|'
+    r'doctorate\s+(?:degree\s+)?(?:is\s+)?required|'
+    r'demonstrated\s+post[\s\-]?doctoral\s+research|'
+    r'established\s+and\s+experienced\s+scientist|'
+    r'research\s+experience\s+after\s+(?:completion\s+of\s+)?(?:your\s+)?ph\.?\s*d\.?|'
+    r'applicant(?:s)?\s+(?:must|should)\s+(?:hold|have)\s+a\s+ph\.?\s*d\.?'
+    r')',
+    re.I
+)
+
+_NEGATION_CONTEXT_RE = re.compile(r'\b(?:not|no|without|prior\s+to|before|non)\b', re.I)
+
+
+def classify_offering_type(title: str, description: str = "", source: str = "") -> Tuple[str, str]:
+    """
+    Classifies a listing's position level so PhD positions and non-PhD roles
+    (postdocs, post-PhD fellowships, staff/faculty, graduate/internships) can both
+    be archived in the database while restricting email/calendar alerts strictly to PhDs.
+
+    Carefully preserves:
+    - Combined calls explicitly advertising both postdocs and PhD students
+      (e.g. "Postdoctoral and PhD Opportunities...") -> "phd_and_postdoc" (eligible).
+    - Topics containing "post-quantum" (not matched by _POSTDOC_TITLE_RE).
+    - PhD postings stating "applicants should not have a PhD yet".
+
+    Returns:
+        (offering_type, reason) where offering_type is one of:
+          "phd", "phd_and_postdoc", "postdoc", "fellowship_post_phd",
+          "staff_or_faculty", "graduate_or_internship"
+    """
+    title_str = (title or "").strip()
+    desc_str = (description or "").strip()
+
+    # Strip post-doc/post-doctoral substrings before checking for "doctoral" in title
+    # so "Post-doctoral fellow" never falsely matches "doctoral".
+    title_no_postdoc = _POSTDOC_TITLE_RE.sub(" ", title_str)
+    has_postdoc_in_title = bool(_POSTDOC_TITLE_RE.search(title_str))
+    has_phd_in_title = bool(_PHD_STUDENT_TITLE_RE.search(title_no_postdoc))
+
+    # Combined PhD + Postdoc posting (eligible for PhD applicants)
+    if has_postdoc_in_title and has_phd_in_title:
+        return "phd_and_postdoc", "Combined PhD and postdoctoral call"
+
+    # 1. Pure postdoc title
+    if has_postdoc_in_title and not has_phd_in_title:
+        return "postdoc", "Postdoctoral position (title)"
+
+    # 2. CERN staff / graduate contract codes (-LD, -FT = staff; -GRAP, -GR, -TECH = graduate/internship)
+    cern_code_match = _CERN_NON_PHD_CODE_RE.search(title_str)
+    if cern_code_match:
+        code = cern_code_match.group(0).upper()
+        if any(k in code for k in ("-LD", "-FT", "-IC")):
+            return "staff_or_faculty", "CERN staff contract (Limited Duration / Fixed Term)"
+        return "graduate_or_internship", "CERN graduate/technical contract (GRAP/GR)"
+
+    # 3. Faculty, professor, lecturer, or associateship titles (unless PhD explicitly in title)
+    if _FACULTY_OR_SENIOR_TITLE_RE.search(title_str) and not has_phd_in_title:
+        return "staff_or_faculty", "Faculty / Senior Scientist / Associateship position (title)"
+
+    # 4. Non-PhD studentships (Technical/Summer Student) vs post-PhD fellowships (Research Fellowship, DESY-Fellowship)
+    non_phd_match = _NON_PHD_STUDENT_OR_FELLOW_TITLE_RE.search(title_str)
+    if non_phd_match and not has_phd_in_title:
+        matched_text = non_phd_match.group(0).lower()
+        if any(k in matched_text for k in ("student", "internship")):
+            return "graduate_or_internship", "Non-PhD studentship / internship (title)"
+        return "fellowship_post_phd", "Post-PhD research fellowship (title)"
+
+    # 5. Description-level check for mislabeled postdocs/fellowships (when title doesn't explicitly say PhD/Doctoral)
+    if desc_str and not has_phd_in_title:
+        for match in _REQUIRES_EXISTING_PHD_DESC_RE.finditer(desc_str):
+            ctx_start = max(0, match.start() - 45)
+            prefix_ctx = desc_str[ctx_start:match.start()]
+            if _NEGATION_CONTEXT_RE.search(prefix_ctx):
+                continue
+            matched = match.group(0).strip()
+            if "post" in matched.lower() and "doc" in matched.lower():
+                return "postdoc", f"Postdoctoral level in description ('{matched}')"
+            if "fellow" in title_str.lower():
+                return "fellowship_post_phd", f"Requires completed PhD ('{matched}')"
+            return "staff_or_faculty", f"Requires completed PhD ('{matched}')"
+
+    return "phd", ""
+
+
+def is_phd_eligible_type(offering_type: Optional[str]) -> bool:
+    """Returns True only for offering types eligible for PhD student alerts/calendar."""
+    return (offering_type or "phd").strip().lower() in ("phd", "phd_and_postdoc")
+
+
+def is_non_phd_listing(title: str, description: str = "", source: str = "") -> Tuple[bool, str]:
+    """
+    Backwards-compatible wrapper around classify_offering_type().
+    Returns (True, reason) if the listing is not a PhD student position, else (False, "").
+    """
+    otype, reason = classify_offering_type(title, description, source=source)
+    if not is_phd_eligible_type(otype):
+        return True, reason
+    return False, ""
 
 class InspireHEPFetcher:
     """
@@ -78,6 +229,9 @@ class InspireHEPFetcher:
         raw_desc = meta.get("description", "")
         clean_desc = self._clean_html(raw_desc)
         
+        # Classify offering type (preserve non-PhD listings in DB for later reference)
+        offering_type, _ = classify_offering_type(position_title, clean_desc, source="inspirehep")
+        
         return {
             "source": "inspirehep",
             "source_id": str(control_num),
@@ -90,7 +244,7 @@ class InspireHEPFetcher:
             "deadline": deadline,
             "arxiv_categories": arxiv_cats,
             "description": clean_desc,
-            "offering_type": "phd"
+            "offering_type": offering_type
         }
 
 class QuantikiFetcher:
@@ -177,6 +331,8 @@ class QuantikiFetcher:
             
         body_el = soup.find("div", class_="field-name-body")
         description = body_el.get_text("\n", strip=True) if body_el else ""
+
+        offering_type, _ = classify_offering_type(title, description, source="quantiki")
         
         institution = "Quantum Research Institution"
         location = "Unspecified"
@@ -200,7 +356,7 @@ class QuantikiFetcher:
             "deadline": deadline,
             "arxiv_categories": ["quant-ph"],
             "description": description or title,
-            "offering_type": "phd"
+            "offering_type": offering_type
         }
 
 class CERNFetcher:
@@ -225,11 +381,6 @@ class CERNFetcher:
             return []
             
         postings = data.get("content", [])
-        physics_keywords = [
-            "physics", "theory", "theoretical", "doctoral", "student", "fellowship",
-            "quantum", "accelerator", "simulation", "phenomenology", "hadron",
-            "reconstruction", "detector", "particle"
-        ]
         
         candidates = []
         exclude_roles = [
@@ -237,8 +388,10 @@ class CERNFetcher:
             "assistant", "apprentissage", "internship", "administrative", "legal",
             "purchaser", "secretariat", "firefighter", "plumber", "electrician"
         ]
+        # Keep doctoral/PhD + physics research roles so postdocs/fellowships are archived in DB
+        # (only doctoral/PhD positions will trigger emails & calendar events)
         academic_roles = [
-            "doctoral", "phd", "student", "fellowship", "physicist", "theoretical physics"
+            "doctoral", "phd", "ph.d", "student", "fellowship", "physicist", "theoretical physics"
         ]
 
         for p in postings:
@@ -285,6 +438,7 @@ class CERNFetcher:
                 desc_parts.append(clean_text)
                 
         full_desc = "\n\n".join(desc_parts)
+        offering_type, _ = classify_offering_type(title, full_desc, source="cern")
         
         # Parse closing date
         deadline = "Unspecified"
@@ -311,7 +465,7 @@ class CERNFetcher:
             "deadline": deadline,
             "arxiv_categories": ["hep-ph", "hep-th", "quant-ph"],
             "description": full_desc or title,
-            "offering_type": "phd"
+            "offering_type": offering_type
         }
 
 class DESYFetcher:
@@ -347,10 +501,11 @@ class DESYFetcher:
             if not onclick:
                 continue
             title_lower = title_attr.lower()
-            if any(k in title_lower for k in ["phd", "doctoral", "promotion", "fellow"]):
+            # Keep PhD, doctoral, postdoc, and fellowship roles (tagged via classify_offering_type)
+            if any(k in title_lower for k in ["phd", "ph.d", "doctoral", "promotion", "doktorand", "postdoc", "post-doc", "fellow"]):
                 phd_rows.append((r, title_attr, onclick))
 
-        print(f"[DESY] Found {len(phd_rows)} active PhD/doctoral listings on DESY portal.")
+        print(f"[DESY] Found {len(phd_rows)} active PhD/research listings on DESY portal.")
         
         results = []
         for r, title_attr, onclick in phd_rows[:limit]:
@@ -381,6 +536,7 @@ class DESYFetcher:
         clean_title = h1.get_text(strip=True) if h1 else fallback_title
         
         text = soup.get_text("\n", strip=True)
+        offering_type, _ = classify_offering_type(clean_title, text, source="desy")
         deadline = "Unspecified"
         dl_match = re.search(r"Deadline:\s*([0-9]{1,2}[\.\-\/][0-9]{1,2}[\.\-\/][0-9]{4})", text, re.IGNORECASE)
         if dl_match:
@@ -404,7 +560,7 @@ class DESYFetcher:
             "deadline": deadline,
             "arxiv_categories": ["hep-ph", "hep-ex", "physics"],
             "description": text or fallback_title,
-            "offering_type": "phd"
+            "offering_type": offering_type
         }
 
 class ScandinavianVarbiFetcher:
@@ -478,11 +634,16 @@ class ScandinavianVarbiFetcher:
                 seen_hrefs.add(href)
                 
                 title_lower = title.lower()
-                is_postdoc = "postdoc" in title_lower or "postdoctoral" in title_lower
-                is_phd = ("phd" in title_lower or "doktorand" in title_lower or "doctoral student" in title_lower or ("doctoral" in title_lower and not is_postdoc))
+                is_academic = (
+                    "phd" in title_lower
+                    or "ph.d" in title_lower
+                    or "doktorand" in title_lower
+                    or "doctoral" in title_lower
+                    or bool(_POSTDOC_TITLE_RE.search(title_lower))
+                )
                 is_relevant = any(k in title_lower for k in self.PHYSICS_KEYWORDS)
                 
-                if is_phd and not is_postdoc and is_relevant:
+                if is_academic and is_relevant:
                     phd_links.append((title, href))
 
             print(f"[ScandinavianVarbi] {inst_name}: Found {len(phd_links)} relevant PhD listings.")
@@ -522,6 +683,7 @@ class ScandinavianVarbiFetcher:
         # Description
         desc_div = soup.find("div", class_="content-wrap") or soup.find("div", class_="container")
         desc = desc_div.get_text("\n", strip=True) if desc_div else clean_title
+        offering_type, _ = classify_offering_type(clean_title, desc, source="scandinavian_varbi")
 
         return {
             "source": "scandinavian_varbi",
@@ -534,7 +696,7 @@ class ScandinavianVarbiFetcher:
             "deadline": deadline,
             "arxiv_categories": ["quant-ph", "hep-th", "physics"],
             "description": desc,
-            "offering_type": "phd"
+            "offering_type": offering_type
         }
 
 class AcademicPositionsFetcher:
